@@ -25,7 +25,8 @@ import type { RetryPolicyConfig } from '@deepseek-ai/dsh-llm'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import type { CredentialRef } from '@deepseek-ai/dsh-credentials'
 import { launchEnvironmentOf } from '@deepseek-ai/dsh-launch-environment'
-import { deepEqualJson, installSettingsSection, settingsNamespace } from '@deepseek-ai/dsh-settings'
+import { deepEqualJson } from '@deepseek-ai/dsh-util-values'
+import type '@deepseek-ai/dsh-settings' // 仅加载声明增强：为 Context 注入 ctx.settings
 import { CommandCodeGoAdapter, DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_TOKENS } from './adapter.js'
 import type { CommandCodeGoConnectionOptions, CommandCodeGoModel } from './adapter.js'
 import { fetchCatalogEfforts, fetchGoModels } from './models.js'
@@ -48,7 +49,7 @@ export const name = 'dsh-cmdgo-provider'
 /** llm 是硬依赖（供应商路由）；webServer / credentials 可选，按需 ctx.get。 */
 export const inject = ['llm']
 
-const NS = settingsNamespace('cmdgo')
+const NS = 'cmdgo' as const
 const PROVIDER = 'commandcode'
 const DEFAULT_API_KEY_ENV = 'COMMANDCODE_API_KEY'
 
@@ -416,7 +417,7 @@ export function apply(ctx: Context, config: Config): void {
     registeredPolicy = policy
   }
 
-  installSettingsSection(ctx, NS, Config, config, {
+  ctx.settings.installSection(ctx, NS, Config, config, {
     setSource: (source) => {
       current = source
     },
