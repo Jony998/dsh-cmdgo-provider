@@ -26,7 +26,7 @@ import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import type { CredentialRef } from '@deepseek-ai/dsh-credentials'
 import { launchEnvironmentOf } from '@deepseek-ai/dsh-launch-environment'
 import { deepEqualJson } from '@deepseek-ai/dsh-util-values'
-import type '@deepseek-ai/dsh-settings' // 仅加载声明增强：为 Context 注入 ctx.settings
+import type {} from '@deepseek-ai/dsh-settings' // 仅加载声明增强：为 Context 注入 ctx.settings
 import { CommandCodeGoAdapter, DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_TOKENS } from './adapter.js'
 import type { CommandCodeGoConnectionOptions, CommandCodeGoModel } from './adapter.js'
 import { fetchCatalogEfforts, fetchGoModels } from './models.js'
