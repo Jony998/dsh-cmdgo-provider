@@ -417,11 +417,14 @@ export function apply(ctx: Context, config: Config): void {
     registeredPolicy = policy
   }
 
-  ctx.settings.installSection(ctx, NS, Config, config, {
-    setSource: (source) => {
-      current = source
-    },
-    onChange: ensureRegistrationFacts,
+  // settings 是可选服务：inject 回调就绪时安装区块，服务缺席时沿用 entry 配置。
+  ctx.inject(['settings'], (sctx) => {
+    sctx.settings.installSection(ctx, NS, Config, config, {
+      setSource: (source) => {
+        current = source
+      },
+      onChange: ensureRegistrationFacts,
+    })
   })
 
   // --- 模型目录实时同步 ---
