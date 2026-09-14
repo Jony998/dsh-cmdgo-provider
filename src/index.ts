@@ -13,7 +13,9 @@
  *    服务器 + Studio 授权地址（登录地址），浏览器授权后自动回收 API Key
  *    并写入凭据存储（默认 COMMANDCODE_API_KEY）。
  * 3. 暴露 `/api/cmdgo/*` HTTP 路由供客户端「CommandCode Go」设置页调用：
- *    生成登录地址、等待回调状态、退出登录。
+ *    生成登录地址、等待回调状态、退出登录、账号启停/移除、额度刷新。
+ * 4. 通过与官方 CLI `/usage` 同源的账单接口读取每个账号的额度，在设置页
+ *    按账号展示 5 小时 / 周滚动窗口与月度额度（见 `usage.ts`）。
  *
  * @module cmdgo
  */
@@ -26,7 +28,7 @@ import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import type { CredentialRef } from '@deepseek-ai/dsh-credentials'
 import { launchEnvironmentOf } from '@deepseek-ai/dsh-launch-environment'
 import { deepEqualJson } from '@deepseek-ai/dsh-util-values'
-import type {} from '@deepseek-ai/dsh-settings' // 仅加载声明增强：为 Context 注入 ctx.settings
+import type {} from '@deepseek-ai/dsh-settings'
 import { CommandCodeGoAdapter, DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_TOKENS } from './adapter.js'
 import type { CommandCodeGoConnectionOptions, CommandCodeGoModel } from './adapter.js'
 import { fetchCatalogEfforts, fetchGoModels } from './models.js'
@@ -34,6 +36,11 @@ import { DEFAULT_STUDIO_BASE, CommandCodeLoginManager } from './oauth.js'
 import type { LoginSuccessInfo, LoginStatus } from './oauth.js'
 import { AccountPool } from './pool.js'
 import type { PoolAccount } from './pool.js'
+import { UsageReader } from './usage.js'
+import type { UsageStatus } from './usage.js'
+import { applyModalities, fetchCatalogModalities, hasKnownModality } from './models.js'
+import type { GoModel } from './models.js'
+import type { ImageResolver } from './protocol.js'
 
 export {
   CommandCodeGoAdapter,
@@ -44,12 +51,22 @@ export type { CommandCodeGoAdapterOptions, CommandCodeGoConnectionOptions, Comma
 export { fetchCatalogEfforts, fetchGoModels, isGoModel, parseCatalogEfforts } from './models.js'
 export { CommandCodeLoginManager, DEFAULT_STUDIO_BASE } from './oauth.js'
 export type { LoginStatus, LoginSuccessInfo } from './oauth.js'
+export { UsageReader, normalizeUsage, resolvePlan } from './usage.js'
+export type {
+  PlanSpec,
+  UsageMonthly,
+  UsagePlanView,
+  UsageReaderOptions,
+  UsageSnapshot,
+  UsageStatus,
+  UsageWindow,
+} from './usage.js'
 
 export const name = 'dsh-cmdgo-provider'
 /** llm 是硬依赖（供应商路由）；webServer / credentials 可选，按需 ctx.get。 */
 export const inject = ['llm']
 
-const NS = 'cmdgo' as const
+const NS = 'cmdgo'
 const PROVIDER = 'commandcode'
 const DEFAULT_API_KEY_ENV = 'COMMANDCODE_API_KEY'
 
@@ -57,6 +74,84 @@ const DEFAULT_API_KEY_ENV = 'COMMANDCODE_API_KEY'
 const DEFAULT_BASE_URL = 'https://api.commandcode.ai'
 /** 目录扫描周期；模型列表稳定，慢轮询足够。 */
 const REFRESH_MS = 15 * 60 * 1000
+
+/** 请求图像投影预算（与 dsh 内置 provider 同量级：0.64 MP / 1 MiB）。 */
+const DEFAULT_REQUEST_IMAGE_PIXELS = 640_000
+const DEFAULT_REQUEST_IMAGE_BYTES = 1024 * 1024
+/** 实时模态注册表最多多久重拉一次（2.5 MB，只在目录出现未知模型时才拉）。 */
+const MODALITY_REFRESH_MS = 6 * 60 * 60 * 1000
+
+/**
+ * 附件服务的结构契约。只用到读取请求图像这一个方法，因此按结构声明而不是
+ * 新增 peer 依赖（`attachments` 是可选服务，缺席时图片降级为占位文字）。
+ * `ctx.get()` 的返回类型是 any，所以这里显式断言，避免接口沦为死代码。
+ */
+interface ImageAttachmentRefLike {
+  attachmentId: string
+  mediaType: string
+  bytes: number
+  width: number
+  height: number
+}
+
+interface ImageAttachmentService {
+  readImageRequest(
+    ref: ImageAttachmentRefLike,
+    policy: { maxPixels: number; maxBytes: number },
+    signal: AbortSignal | undefined,
+  ): Promise<{ data: Uint8Array; mediaType: string }>
+}
+
+/**
+ * dsh-client-connection 提供的 Host 连接服务。只用它自带的
+ * `requestRejection`：那是 harness 保护自身 `/api/*` 的同一套闸门
+ * （Host/Origin 围墙 + 浏览器会话鉴权），返回 403 / 401 / undefined。
+ */
+interface ConnectionGate {
+  requestRejection(request: { headers: Record<string, string | string[] | undefined> }): number | undefined
+}
+
+/** 本机回环主机名（含 IPv6 的带括号写法）。 */
+function isLoopbackHostname(hostname: string): boolean {
+  return hostname === 'localhost'
+    || hostname === '::1'
+    || hostname === '[::1]'
+    || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(hostname)
+}
+
+/**
+ * `connection` 服务缺席时的最小信任围墙（无浏览器的 composition）。
+ *
+ * 与 harness 自带闸门同一判据：Host 必须是本机回环，跨站标记一律拒绝，
+ * 带 Origin 时 Origin 必须与 Host 同源。网络可达性与鉴权不在本函数范围——
+ * 有 connection 服务时一律走它，那里才有真正的会话鉴权。
+ *
+ * @param headers - Node 请求头（小写键）。
+ * @returns 拒绝时的 HTTP 状态码；放行时 undefined。
+ */
+export function browserTrustRejection(
+  headers: Record<string, string | string[] | undefined>,
+): number | undefined {
+  const host = headers.host
+  if (typeof host !== 'string' || host.length === 0) return 403
+  let hostUrl: URL
+  try {
+    hostUrl = new URL(`http://${host}`)
+  } catch {
+    return 403
+  }
+  if (!isLoopbackHostname(hostUrl.hostname)) return 403
+  if (headers['sec-fetch-site'] === 'cross-site') return 403
+  const origin = headers.origin
+  if (typeof origin === 'string' && origin.length > 0) {
+    try {
+      if (new URL(origin).host !== hostUrl.host) return 403
+    } catch {
+      return 403
+    }
+  }
+  return undefined
+}
 
 /**
  * 插件配置：同时作为 Models 页里该供应商的设置区块形状。
@@ -138,6 +233,43 @@ export function apply(ctx: Context, config: Config): void {
   adoptTimer.unref?.()
   ctx.effect(() => () => { clearInterval(adoptTimer) })
 
+  // --- 账号额度：5 小时 / 周滚动窗口 + 月度额度（官方 CLI `/usage` 同源接口）---
+  // 状态接口每 2.5s 被前端轮询一次，所以这里只读缓存、按 TTL 在后台补刷新，
+  // 保证 /status 永远不会被上游额度请求拖慢。
+  const usageReader = new UsageReader({
+    baseURL: () => options().baseURL,
+    log: (message) => { ctx.logger.info(message) },
+  })
+
+  /** 取账号的 API key；池账号与主 ref 通用（只用 account.ref）。 */
+  const accountKey = async (account: { ref: CredentialRef }): Promise<string | undefined> => {
+    const credentials = ctx.get('credentials')
+    if (credentials === undefined) return undefined
+    return pool.keyOf(credentials, account)
+  }
+
+  /** 即发即忘地补一次额度快照；TTL 内或已有请求在飞时直接跳过。 */
+  const refreshUsage = (account: { ref: CredentialRef }): void => {
+    if (!usageReader.stale(account.ref)) return
+    void accountKey(account).then((key) => {
+      if (key === undefined) {
+        usageReader.markMissing(account.ref)
+        return undefined
+      }
+      return usageReader.refresh(account.ref, key)
+    }).catch(() => { /* 失败原因已记录在 reader 里，UI 会显示 warning */ })
+  }
+
+  /** 强制刷新（设置页「刷新额度」），等待完成后返回。 */
+  const forceRefreshUsage = async (account: { ref: CredentialRef }): Promise<void> => {
+    const key = await accountKey(account)
+    if (key === undefined) {
+      usageReader.markMissing(account.ref)
+      return
+    }
+    await usageReader.refresh(account.ref, key, { force: true }).catch(() => {})
+  }
+
   const resolveApiKey = async (): Promise<string> => {
     const ref = currentRef()
     const credentials = ctx.get('credentials')
@@ -191,6 +323,8 @@ export function apply(ctx: Context, config: Config): void {
       }
       const account = await pool.add(credentials, info)
       ctx.logger.info(`[cmdgo] API key 已入池 ${account.ref}${info.userName === undefined ? '' : `（user=${info.userName}）`}`)
+      // 新账号立即拉一次额度，设置页无需等待 TTL。
+      void forceRefreshUsage(account)
     } catch (error) {
       ctx.logger.error('[cmdgo] 凭据写入失败')
       ctx.logger.error(error)
@@ -234,7 +368,13 @@ export function apply(ctx: Context, config: Config): void {
       cooling: boolean
       lastError?: string
       configured: boolean
+      /** 池为空时为主 ref 的只读展示行（不可启停/移除）。 */
+      synthetic?: boolean
+      /** 该账号的额度快照；首次轮询时可能尚未就绪。 */
+      usage?: UsageStatus
     }>
+    /** 最近一次目录同步的错误；为空表示目录已就绪。 */
+    catalogError?: string
   }> {
     const ref = currentRef()
     const credentials = ctx.get('credentials')
@@ -248,11 +388,17 @@ export function apply(ctx: Context, config: Config): void {
       }
     }
     const now = Date.now()
-    const rows = await Promise.all((await pool.list()).map(async (account: PoolAccount) => {
+    const pooled = await pool.list()
+    // 池为空但主 ref 有 key 时也展示一行：升级用户在被收编前同样能看到额度。
+    const listed: Array<PoolAccount & { synthetic?: boolean }> = pooled.length > 0
+      ? pooled
+      : (configured ? [{ id: 'default', ref, addedAt: 0, enabled: true, failCount: 0, synthetic: true }] : [])
+    const rows = await Promise.all(listed.map(async (account) => {
       let accountConfigured = false
       if (credentials !== undefined) {
         try { accountConfigured = (await credentials.describe(account.ref)).configured } catch (_describeFailure) { /* 视为缺失 */ }
       }
+      refreshUsage(account)
       return {
         id: account.id,
         ref: account.ref,
@@ -264,6 +410,8 @@ export function apply(ctx: Context, config: Config): void {
         cooling: (account.cooldownUntil ?? 0) > now,
         ...(account.lastError === undefined ? {} : { lastError: account.lastError }),
         configured: accountConfigured,
+        ...(account.synthetic === true ? { synthetic: true } : {}),
+        usage: usageReader.snapshot(account.ref),
       }
     }))
     return {
@@ -272,6 +420,7 @@ export function apply(ctx: Context, config: Config): void {
       credentialConfigured: configured,
       ...(source === undefined ? {} : { credentialSource: source }),
       modelCount: scanned.length,
+      ...(catalogError === undefined ? {} : { catalogError }),
       login: login.status,
       activeAccounts: pool.activeCount(now),
       accounts: rows,
@@ -320,9 +469,41 @@ export function apply(ctx: Context, config: Config): void {
       kind: 'prefix',
       path: '/api/cmdgo',
       handler: async (rawReq: unknown, rawRes: unknown): Promise<void> => {
-        const req = rawReq as { method?: string; url?: string; on: (event: string, cb: (chunk?: Buffer) => void) => void }
+        const req = rawReq as {
+          method?: string
+          url?: string
+          headers?: Record<string, string | string[] | undefined>
+          on: (event: string, cb: (chunk?: Buffer) => void) => void
+        }
         const pathname = (req.url ?? '/').split('?')[0].replace(/\/+$/, '')
         const action = pathname.slice('/api/cmdgo'.length) || '/'
+        // --- 浏览器信任 / 鉴权闸门 ---
+        // 这些路由此前既无鉴权也不校验 Origin/Content-Type：恶意页面能用
+        // CORS 安全列表类型（text/plain，不触发预检）跨站 POST，静默触发
+        // /usage/refresh（消耗额度）或 /account/remove（删除账号）。
+        // 优先复用 connection 服务自带的闸门（与 harness 保护 /api/* 同一套），
+        // 它在 0.0.0.0 部署与 LAN 访问下也正确；缺席时退化为本机最小围墙。
+        const headers = req.headers ?? {}
+        const connection = ctx.get('connection') as ConnectionGate | undefined
+        const rejection = connection !== undefined
+          ? connection.requestRejection({ headers })
+          : browserTrustRejection(headers)
+        if (rejection !== undefined) {
+          ctx.logger.warn('[cmdgo] 已拒绝 %s %s（HTTP %d）', req.method ?? 'GET', pathname, rejection)
+          sendJson(rawRes, rejection, {
+            ok: false,
+            error: rejection === 401
+              ? '需要浏览器会话凭据：请从 dsh web 打印的地址打开页面'
+              : '已拒绝跨站或非本机请求',
+          })
+          return
+        }
+        // 跨站「简单请求」兜底：只接受 JSON 正文（其它类型会被浏览器
+        // 当安全列表请求直接发出，从而绕过预检）。
+        if (req.method === 'POST' && !/application\/json/i.test(String(headers['content-type'] ?? ''))) {
+          sendJson(rawRes, 415, { ok: false, error: 'Content-Type 必须是 application/json' })
+          return
+        }
         try {
           if (req.method === 'GET' && (action === '/status' || action === '/')) {
             sendJson(rawRes, 200, { ok: true, ...(await statusSnapshot()) })
@@ -363,6 +544,17 @@ export function apply(ctx: Context, config: Config): void {
               : { ok: false, error: '账号不存在' })
             return
           }
+          if (req.method === 'POST' && action === '/usage/refresh') {
+            const body = await readJson(req)
+            const id = typeof body.id === 'string' ? body.id : ''
+            const pooled = await pool.list()
+            const targets = id.length > 0 ? pooled.filter((a) => a.id === id) : pooled
+            // 池为空时刷新主 ref（与 /status 的合成行对应）。
+            const accounts: Array<{ ref: CredentialRef }> = targets.length > 0 ? targets : [{ ref: currentRef() }]
+            await Promise.all(accounts.map((account) => forceRefreshUsage(account)))
+            sendJson(rawRes, 200, { ok: true, refreshed: accounts.length })
+            return
+          }
           if (req.method === 'POST' && action === '/logout') {
             await readJson(req)
             const credentials = ctx.get('credentials')
@@ -392,9 +584,26 @@ export function apply(ctx: Context, config: Config): void {
     if (credentials === undefined) return undefined
     return pool.findByKey(credentials, apiKey)
   }
+  // --- 图像输入：把 harness 的附件引用解析成网关要的 data URL ---
+  // 附件服务是可选的：没有它时适配器会把图片降级成占位文字，绝不静默丢图。
+  const requestImageEncoding = { maxPixels: DEFAULT_REQUEST_IMAGE_PIXELS, maxBytes: DEFAULT_REQUEST_IMAGE_BYTES }
+
+  /** 读取一份附件的请求版本并编码成 `data:<mediaType>;base64,<bytes>`。 */
+  const resolveImage: ImageResolver = async (block) => {
+    const attachments = ctx.get('attachments') as ImageAttachmentService | undefined
+    if (attachments === undefined) return undefined
+    const projected = await attachments.readImageRequest(
+      block.attachment,
+      requestImageEncoding,
+      undefined,
+    )
+    return `data:${projected.mediaType};base64,${Buffer.from(projected.data).toString('base64')}`
+  }
+
   const adapter = new CommandCodeGoAdapter({
     options,
     resolveApiKey,
+    resolveImage,
     poolSize: () => Math.max(1, pool.size),
     onKeySuccess: async (apiKey) => {
       const account = await accountForKey(apiKey)
@@ -417,9 +626,10 @@ export function apply(ctx: Context, config: Config): void {
     registeredPolicy = policy
   }
 
-  // settings 是可选服务：inject 回调就绪时安装区块，服务缺席时沿用 entry 配置。
-  ctx.inject(['settings'], (sctx) => {
-    sctx.settings.installSection(ctx, NS, Config, config, {
+  // dsh 0.1.5 起 settings 区块改为服务方法 `ctx.settings.installSection`，
+  // 必须在注入 settings 服务的回调里注册（旧版是顶层函数 installSettingsSection）。
+  ctx.inject(['settings'], (settingsCtx) => {
+    settingsCtx.settings.installSection(ctx, NS, Config, config, {
       setSource: (source) => {
         current = source
       },
@@ -428,44 +638,140 @@ export function apply(ctx: Context, config: Config): void {
   })
 
   // --- 模型目录实时同步 ---
-  let refreshTimer: ReturnType<typeof setInterval> | undefined
+  // 用 setTimeout 链而不是 setInterval：首扫失败必须立刻重试，不能干等 15 分钟。
+  let refreshTimer: ReturnType<typeof setTimeout> | undefined
 
   ctx.effect(() => () => {
-    if (refreshTimer !== undefined) clearInterval(refreshTimer)
+    if (refreshTimer !== undefined) clearTimeout(refreshTimer)
     refreshTimer = undefined
   })
 
-  /** 扫描 Go 目录并换入 adapter 视图。 */
+  // 实时模态注册表：离线快照没见过的模型才去拉（2.5 MB），且最多 6 小时一次。
+  let liveModalities: Map<string, string[]> | undefined
+  let modalityAttemptAt = 0
+
+  /**
+   * 补齐离线快照里没有的模型模态。目录里全是已知 id 时零网络开销；
+   * 失败按同样的时间窗退避，不会每次 sync 重试拖慢目录刷新。
+   */
+  async function ensureModalities(ids: readonly string[]): Promise<Map<string, string[]> | undefined> {
+    const unknown = ids.filter((id) => !hasKnownModality(id) && liveModalities?.get(id) === undefined)
+    if (unknown.length === 0) return liveModalities
+    if (Date.now() - modalityAttemptAt < MODALITY_REFRESH_MS) return liveModalities
+    modalityAttemptAt = Date.now()
+    try {
+      liveModalities = await fetchCatalogModalities()
+      ctx.logger.info('[cmdgo] 已同步实时模态注册表（%d 条）：%s', liveModalities.size, unknown.join(', '))
+    } catch (error) {
+      ctx.logger.warn('[cmdgo] 模态注册表拉取失败（沿用离线快照）: %s', error instanceof Error ? error.message : String(error))
+    }
+    return liveModalities
+  }
+
+  /** 把目录条目转成 adapter 视图；effort 可用时一并带上。 */
+  const toScanned = (entries: readonly GoModel[], efforts?: ReadonlyMap<string, string[]>): CommandCodeGoModel[] =>
+    entries.map((entry) => {
+      const effort = efforts?.get(entry.id)
+      return {
+        id: entry.id,
+        name: entry.name,
+        contextWindow: entry.contextWindow,
+        inputModalities: entry.inputModalities,
+        ...(effort === undefined ? {} : { efforts: effort }),
+      }
+    })
+
+  /**
+   * 客户端目录投影里会变的部分：id / name / efforts。
+   *
+   * `buildModelCatalog` 只投影这些字段（外加 description），**不含
+   * inputModalities**——所以模态变化不必惊动客户端，effort 变化则必须。
+   */
+  const clientCatalogKey = (models: readonly CommandCodeGoModel[]): string =>
+    models.map(m => `${m.id}\u0000${m.name}\u0000${m.efforts?.join(',') ?? ''}`).join('\u0001')
+
+  /**
+   * 换入新目录视图；无变化时不写、不刷屏。
+   *
+   * **目录到货后必须宣告一次**：`apply()` 里 adapter 是在目录为空时注册的，
+   * 而客户端的 `ModelCatalogDirectory` 只在这几个事件上失效——
+   * `llm/adapters-updated` / `settings/document-updated` /
+   * `credentials/reference-updated`。若页面在首扫完成前加载，它会缓存
+   * 「commandcode 有 0 个模型」的快照，随后 host 侧的
+   * `buildModelCatalog` 又会把 0 模型的供应商分组过滤掉，于是重启后先打开页面
+   * 就看不到该供应商，直到手动刷新。（登录后能看到，是因为写凭据会触发
+   * `credentials/reference-updated`，把这个问题掩盖了。）
+   *
+   * `registration.replace()` 正是发布 `llm/adapters-updated` 的入口——dsh-llm 的
+   * 注释写明「a `replace` announces itself exactly like a first registration」。
+   * 只在与客户端可见投影真正变化时宣告，避免纯模态变化造成无谓的客户端重载。
+   */
+  const publish = (next: CommandCodeGoModel[]): void => {
+    if (deepEqualJson(next, scanned)) return
+    const changedForClient = clientCatalogKey(next) !== clientCatalogKey(scanned)
+    scanned = next
+    const visionCount = next.filter(m => m.inputModalities?.includes('image')).length
+    ctx.logger.info('[cmdgo] synced %d Go model(s)（%d 个支持图像）: %s', next.length, visionCount, next.map(m => m.id).join(', '))
+    if (changedForClient) registration.replace([PROVIDER])
+  }
+
+  /**
+   * 扫描 Go 目录并换入 adapter 视图。
+   *
+   * 顺序很关键：**先发布模型列表，再补可选元数据**。模型模态来自离线快照
+   * （同步且完整），因此列表本身不必等 jsDelivr 的 effort 元数据，更不必等
+   * 那 2.5 MB 的实时注册表——否则上游一慢，用户在整个等待期看到的就是
+   * 「0 个模型」，而 dsh 会把 0 模型的供应商分组整个过滤掉。
+   */
   async function sync(): Promise<void> {
     const entries = await fetchGoModels()
     if (entries.length === 0) {
       throw new Error('no Go models found; keeping the previous catalog')
     }
-    // effort 元数据尽力而为：目录抖动不能拖垮模型列表。
-    let efforts = new Map<string, string[]>()
+    publish(toScanned(entries))
+    // effort 元数据尽力而为：慢或被墙都不影响已经可用的模型列表。
+    let efforts: Map<string, string[]> | undefined
     try {
       efforts = await fetchCatalogEfforts()
     } catch (error) {
       ctx.logger.warn('[cmdgo] effort catalog scan failed: %s', error instanceof Error ? error.message : String(error))
     }
-    const next = entries.map(entry => ({
-      id: entry.id,
-      name: entry.name,
-      contextWindow: entry.contextWindow,
-      ...(efforts.get(entry.id) === undefined ? {} : { efforts: efforts.get(entry.id)! }),
-    }))
-    if (deepEqualJson(next, scanned)) return
-    scanned = next
-    ctx.logger.info('[cmdgo] synced %d Go model(s): %s', next.length, next.map(m => m.id).join(', '))
+    if (efforts !== undefined) publish(toScanned(entries, efforts))
+    // 目录出现快照未知的模型时，才补拉实时模态注册表。
+    const live = await ensureModalities(entries.map(entry => entry.id))
+    if (live !== undefined) publish(toScanned(applyModalities(entries, live), efforts))
   }
 
-  void sync().catch((error: unknown) => {
-    ctx.logger.warn('[cmdgo] 初始模型目录扫描失败: %s', error instanceof Error ? error.message : String(error))
-  })
-  refreshTimer = setInterval(() => {
-    void sync().catch((error: unknown) => {
-      ctx.logger.warn('[cmdgo] 模型目录刷新失败: %s', error instanceof Error ? error.message : String(error))
-    })
-  }, REFRESH_MS)
-  refreshTimer.unref?.()
+  // 首扫失败必须快速重试：设备刚启动时网络往往还没就绪，若沿用 15 分钟周期，
+  // 模型列表会整整空 15 分钟（UI 表现为「同步模型 0」）。
+  const RETRY_BACKOFF_MS = [3_000, 10_000, 30_000, 60_000]
+  let retryIndex = 0
+  let catalogError: string | undefined
+
+  const schedule = (delayMs: number): void => {
+    if (refreshTimer !== undefined) clearTimeout(refreshTimer)
+    refreshTimer = setTimeout(() => { void runSync() }, delayMs)
+    refreshTimer.unref?.()
+  }
+
+  async function runSync(): Promise<void> {
+    try {
+      await sync()
+      retryIndex = 0
+      catalogError = undefined
+      schedule(REFRESH_MS)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      catalogError = message
+      // 已有目录时按常规周期重试；一次都还没成功则快速退避重试。
+      const delay = scanned.length > 0
+        ? REFRESH_MS
+        : RETRY_BACKOFF_MS[Math.min(retryIndex, RETRY_BACKOFF_MS.length - 1)]!
+      retryIndex += 1
+      ctx.logger.warn('[cmdgo] 模型目录同步失败（%ds 后重试）: %s', Math.round(delay / 1000), message)
+      schedule(delay)
+    }
+  }
+
+  void runSync()
 }

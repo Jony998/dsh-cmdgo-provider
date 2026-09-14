@@ -82,10 +82,34 @@ interface CcToolResultContent {
   output: { type: 'text' | 'error-text'; value: string }
 }
 
+/**
+ * Image part as the gateway wants it. The CLI's Anthropic-shaped internal
+ * blocks are converted to exactly this before dispatch (`convertUserMessage`):
+ * a bare `image` data URL, with no `source` wrapper. The gateway normalizes it
+ * into a `{type:'file', mediaType, data}` prompt part.
+ */
+interface CcImageContent {
+  type: 'image'
+  image: string
+}
+
+type CcUserPart = { type: 'text'; text: string } | CcImageContent
+
 type CcMessage =
-  | { role: 'user'; content: string | unknown[] }
+  | { role: 'user'; content: string | CcUserPart[] }
   | { role: 'assistant'; content: Array<{ type: 'text'; text: string } | { type: 'reasoning'; text: string } | CcToolCallContent> }
   | { role: 'tool'; content: CcToolResultContent[] }
+
+/** Harness image block, derived so no attachment type needs to be imported. */
+type ImageBlock = Extract<ContentBlock, { type: 'image' }>
+
+/**
+ * Resolve one harness image attachment into the gateway's data URL
+ * (`data:<mediaType>;base64,<bytes>`). Returns undefined when the attachment
+ * cannot be read; the serializer then substitutes an explicit placeholder
+ * rather than dropping the image silently.
+ */
+export type ImageResolver = (block: ImageBlock) => Promise<string | undefined>
 
 interface CcTool {
   type: 'function'
@@ -144,7 +168,16 @@ function toolResultOutput(
     : { type: 'text', value: value || '(no output)' }
 }
 
-function serializeAssistant(message: Message): Extract<CcMessage, { role: 'assistant' }> {
+/**
+ * 序列化一条 assistant 消息。
+ *
+ * `resultIds` 是本轮所有工具结果的 id 集合：**没有对应结果的工具调用必须丢掉**。
+ * 网关对「有 tool-call 却没有对应 tool 结果」是硬错误——实测返回
+ * `{"type":"error","error":{"type":"server_error","message":"Tool result is missing for tool call …"}}`
+ * 且不带 finish-step。长时间会话被压缩、或工具执行被中断时，历史里很容易出现这种
+ * 孤儿调用；丢掉它比让整轮失败好。
+ */
+function serializeAssistant(message: Message, resultIds?: ReadonlySet<string>): Extract<CcMessage, { role: 'assistant' }> | undefined {
   const parts: Extract<CcMessage, { role: 'assistant' }>['content'] = []
   for (const block of message.content) {
     if (block.type === 'text') {
@@ -152,6 +185,7 @@ function serializeAssistant(message: Message): Extract<CcMessage, { role: 'assis
     } else if (block.type === 'reasoning') {
       parts.push({ type: 'reasoning', text: block.text })
     } else if (block.type === 'tool-call') {
+      if (resultIds !== undefined && !resultIds.has(block.id)) continue
       parts.push({
         type: 'tool-call',
         toolCallId: block.id,
@@ -160,7 +194,24 @@ function serializeAssistant(message: Message): Extract<CcMessage, { role: 'assis
       })
     }
   }
+  // 整条消息只剩被丢掉的孤儿工具调用时，空 assistant 消息同样会被网关拒绝。
+  if (parts.length === 0) return undefined
   return { role: 'assistant', content: parts }
+}
+
+/** 收集全部工具结果的 toolCallId（含嵌在 tool-result 内容里的）。 */
+function collectToolResultIds(messages: readonly Message[]): Set<string> {
+  const ids = new Set<string>()
+  const walk = (blocks: readonly ContentBlock[]): void => {
+    for (const block of blocks) {
+      if (block.type === 'tool-result') {
+        ids.add(block.toolCallId)
+        walk(block.content)
+      }
+    }
+  }
+  for (const message of messages) walk(message.content)
+  return ids
 }
 
 function safeParseJson(raw: string): unknown {
@@ -171,35 +222,114 @@ function safeParseJson(raw: string): unknown {
   }
 }
 
-function serializeUser(message: Message): CcMessage {
+/**
+ * Collect every image block in a message, descending into tool-result content
+ * exactly like the harness's own `contentHasImage` does.
+ */
+function collectImages(blocks: ContentBlock[]): ImageBlock[] {
+  const found: ImageBlock[] = []
+  for (const block of blocks) {
+    if (block.type === 'image') found.push(block)
+    else if (block.type === 'tool-result') found.push(...collectImages(block.content))
+  }
+  return found
+}
+
+/** Placeholder used when an image is present but cannot be read. */
+function omittedImageText(block: ImageBlock): string {
+  return `[image omitted: attachment ${String(block.attachment.attachmentId).slice(0, 23)} could not be read]`
+}
+
+/** Turn harness image blocks into gateway parts (or explicit placeholders). */
+async function imageParts(blocks: ImageBlock[], resolveImage?: ImageResolver): Promise<CcUserPart[]> {
+  const parts: CcUserPart[] = []
+  for (const block of blocks) {
+    let dataUrl: string | undefined
+    if (resolveImage !== undefined) {
+      try {
+        dataUrl = await resolveImage(block)
+      } catch (_imageResolutionFailure) {
+        dataUrl = undefined
+      }
+    }
+    parts.push(dataUrl === undefined
+      ? { type: 'text', text: omittedImageText(block) }
+      : { type: 'image', image: dataUrl })
+  }
+  return parts
+}
+
+/**
+ * Serialize one harness message into the gateway's message list.
+ *
+ * Mirrors the CLI's `convertUserMessage`: tool results become their own
+ * `tool` message and text/images become a following `user` message, so a turn
+ * carrying both keeps both. A lone text part stays a plain string, which is
+ * what the gateway expects for ordinary chat turns. Images nested in
+ * tool-result content ride in that follow-up user message — the tool message
+ * itself is text-only.
+ */
+async function serializeUser(message: Message, resolveImage?: ImageResolver): Promise<CcMessage[]> {
+  const out: CcMessage[] = []
   const toolResults = message.content.filter(
     (block): block is Extract<ContentBlock, { type: 'tool-result' }> => block.type === 'tool-result',
   )
+  if (toolResults.length > 0) {
+    out.push({
+      role: 'tool',
+      content: toolResults.map(result => ({
+        type: 'tool-result' as const,
+        toolCallId: result.toolCallId,
+        toolName: 'unknown',
+        output: toolResultOutput(result),
+      })),
+    })
+  }
   const text = flattenText(message.content)
-  if (text.length > 0 || toolResults.length === 0) {
-    return { role: 'user', content: text }
+  const images = await imageParts(collectImages(message.content), resolveImage)
+  if (text.length > 0 || images.length > 0) {
+    const parts: CcUserPart[] = [
+      ...(text.length > 0 ? [{ type: 'text' as const, text }] : []),
+      ...images,
+    ]
+    const single = parts.length === 1 ? parts[0] : undefined
+    out.push({
+      role: 'user',
+      content: single !== undefined && single.type === 'text' ? single.text : parts,
+    })
   }
-  return {
-    role: 'tool',
-    content: toolResults.map(result => ({
-      type: 'tool-result' as const,
-      toolCallId: result.toolCallId,
-      toolName: 'unknown',
-      output: toolResultOutput(result),
-    })),
-  }
+  // 空消息也要占位，否则整轮会塌陷。
+  if (out.length === 0) out.push({ role: 'user', content: '' })
+  return out
 }
 
-/** Build the gateway request envelope for one harness call. */
-export function buildRequest(options: GenerateOptions): CcRequestEnvelope {
+/**
+ * Build the gateway request envelope for one harness call.
+ *
+ * @param options - harness call options.
+ * @param resolveImage - optional resolver turning harness image attachments
+ * into gateway data URLs. Without it images degrade to an explicit placeholder
+ * instead of being dropped.
+ */
+export async function buildRequest(
+  options: GenerateOptions,
+  resolveImage?: ImageResolver,
+): Promise<CcRequestEnvelope> {
   let system = options.system ?? ''
   const messages: CcMessage[] = []
+  // 先扫一遍工具结果：孤儿工具调用会被 drop（见 serializeAssistant）。
+  const resultIds = collectToolResultIds(options.messages)
   for (const message of options.messages) {
     if (message.role === 'system') {
       system += (system ? '\n\n' : '') + flattenText(message.content)
       continue
     }
-    messages.push(message.role === 'assistant' ? serializeAssistant(message) : serializeUser(message))
+    if (message.role === 'assistant') {
+      const serialized = serializeAssistant(message, resultIds)
+      if (serialized !== undefined) messages.push(serialized)
+      continue
+    }
+    messages.push(...await serializeUser(message, resolveImage))
   }
 
   const tools: CcTool[] = (options.tools ?? [])
@@ -243,13 +373,70 @@ export function buildRequest(options: GenerateOptions): CcRequestEnvelope {
   }
 }
 
+/** 事件流状态：块下标 + 是否已产出终态 finish。 */
+export interface CcStreamState {
+  blockIndex: number
+  /** 已产出 finish 块（finish-step 或 finish 都可能先到，只认第一个）。 */
+  finished?: boolean
+}
+
+/**
+ * Extract the human message from a gateway stream error part.
+ *
+ * The gateway does NOT use the AI SDK's plain `errorText` shape here — the
+ * observed form is `{"type":"error","error":{"type":"server_error","message":"…"}}`.
+ * Both, plus a bare `message`, are handled so the real cause is never lost.
+ *
+ * @returns the message, or undefined when the part carries none.
+ */
+export function streamErrorText(event: CcStreamEvent): string | undefined {
+  const direct = event.errorText ?? event.message
+  if (typeof direct === 'string' && direct.length > 0) return direct
+  const nested = event.error
+  if (typeof nested === 'string' && nested.length > 0) return nested
+  if (isRecord(nested)) {
+    for (const key of ['message', 'errorText', 'detail'] as const) {
+      const value = nested[key]
+      if (typeof value === 'string' && value.length > 0) return value
+    }
+    // 再嵌一层（如 {error:{error:{message}}}）。
+    const deeper = nested.error
+    if (isRecord(deeper) && typeof deeper.message === 'string' && deeper.message.length > 0) {
+      return deeper.message
+    }
+  }
+  return undefined
+}
+
+/**
+ * Map a gateway stream error part to a stable harness failure code.
+ *
+ * Request-shape faults ("Tool result is missing", invalid parameters) must NOT
+ * be classified as failover-worthy: retrying them on another account only
+ * burns quota on a request that can never succeed.
+ */
+export function streamErrorCode(event: CcStreamEvent, message: string): string {
+  const text = message.toLowerCase()
+  if (/tool result is missing|invalid|malformed|unsupported|required|must be|too (long|large)/.test(text)) {
+    return 'INVALID_REQUEST'
+  }
+  if (/rate ?limit|quota|too many requests|usage limit|exceeded/.test(text)) return 'RATE_LIMIT'
+  if (/unauthor|forbidden|invalid api key|expired/.test(text)) return 'AUTH'
+  if (/context|token limit|too many tokens/.test(text)) return 'CONTEXT_WINDOW_EXCEEDED'
+  if (/overload|unavailable|internal|server error|timeout|upstream/.test(text)) return 'SERVER'
+  const kind = isRecord(event.error) && typeof event.error.type === 'string' ? event.error.type.toLowerCase() : ''
+  if (kind.includes('server')) return 'SERVER'
+  if (kind.includes('auth')) return 'AUTH'
+  return 'SERVER'
+}
+
 /**
  * Translate one gateway stream event into one or more harness StreamChunks.
  * @returns an empty array when the event has no harness representation.
  */
 export function eventToChunks(
   event: CcStreamEvent,
-  state: { blockIndex: number },
+  state: CcStreamState,
 ): StreamChunk[] {
   const chunks: StreamChunk[] = []
   switch (event.type) {
@@ -289,8 +476,16 @@ export function eventToChunks(
       })
       break
     }
-    case 'finish-step': {
-      const usage = isRecord(event.usage) ? event.usage as unknown as CcUsage : undefined
+    // finish-step 是每个 step 的终态；finish 是整条流的终态。正常情况两者都到，
+    // 但网关在某些路由/错误路径下只发 finish，因此两者都当终态处理，且只认第一个
+    // ——否则一条完整的回答会因为缺 finish-step 被判成截断而整轮失败。
+    case 'finish-step':
+    case 'finish': {
+      if (state.finished === true) break
+      state.finished = true
+      const usage = isRecord(event.usage)
+        ? event.usage as unknown as CcUsage
+        : isRecord(event.totalUsage) ? event.totalUsage as unknown as CcUsage : undefined
       if (usage) {
         const inputDetails = isRecord(usage.inputTokenDetails) ? usage.inputTokenDetails : undefined
         const outputDetails = isRecord(usage.outputTokenDetails) ? usage.outputTokenDetails : undefined
@@ -313,6 +508,11 @@ export function eventToChunks(
       }
       const reason = event.finishReason ?? event.rawFinishReason ?? 'stop'
       chunks.push({ type: 'finish', reason: mapFinishReason(reason) })
+      break
+    }
+    // error / abort 由适配器转成 LlmError（要带上真实原因），这里不产出 chunk。
+    case 'error':
+    case 'abort': {
       break
     }
   }
