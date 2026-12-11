@@ -31,14 +31,17 @@ import { deepEqualJson } from '@deepseek-ai/dsh-util-values'
 import type {} from '@deepseek-ai/dsh-settings'
 import { CommandCodeGoAdapter, DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_TOKENS } from './adapter.js'
 import type { CommandCodeGoConnectionOptions, CommandCodeGoModel } from './adapter.js'
-import { fetchCatalogEfforts, fetchGoModels } from './models.js'
+import { applyModalities, fetchAllModels, fetchCatalog, fetchCatalogModalities, hasKnownModality, selectGoModels } from './models.js'
 import { DEFAULT_STUDIO_BASE, CommandCodeLoginManager } from './oauth.js'
 import type { LoginSuccessInfo, LoginStatus } from './oauth.js'
 import { AccountPool } from './pool.js'
 import type { PoolAccount } from './pool.js'
 import { UsageReader } from './usage.js'
 import type { UsageStatus } from './usage.js'
-import { applyModalities, fetchCatalogModalities, hasKnownModality } from './models.js'
+import { CallMeter } from './meter.js'
+import type { MeterSnapshot } from './meter.js'
+import { RequestStats } from './request-stats.js'
+import type { RequestStatsView } from './request-stats.js'
 import type { GoModel } from './models.js'
 import type { ImageResolver } from './protocol.js'
 
@@ -48,10 +51,20 @@ export {
   DEFAULT_MAX_TOKENS,
 } from './adapter.js'
 export type { CommandCodeGoAdapterOptions, CommandCodeGoConnectionOptions, CommandCodeGoModel } from './adapter.js'
-export { fetchCatalogEfforts, fetchGoModels, isGoModel, parseCatalogEfforts } from './models.js'
+export { fetchCatalog, fetchCatalogEfforts, fetchGoModels, isGoModel, parseCatalogEfforts, parseCatalogPlans, selectGoModels } from './models.js'
 export { CommandCodeLoginManager, DEFAULT_STUDIO_BASE } from './oauth.js'
 export type { LoginStatus, LoginSuccessInfo } from './oauth.js'
 export { UsageReader, normalizeUsage, resolvePlan } from './usage.js'
+export { CallMeter, MIN_METER_CALLS, MIN_METER_SAMPLES } from './meter.js'
+export type { CallMeterOptions, MeterSnapshot } from './meter.js'
+export { cacheHitRate, RequestStats, DEFAULT_MAX_SESSION_ROWS } from './request-stats.js'
+export type {
+  RequestStatsCounters,
+  RequestStatsLast,
+  RequestStatsRow,
+  RequestStatsSample,
+  RequestStatsView,
+} from './request-stats.js'
 export type {
   PlanSpec,
   UsageMonthly,
@@ -94,12 +107,64 @@ interface ImageAttachmentRefLike {
   height: number
 }
 
+/**
+ * `readImageRequest` 的第二参数按宿主版本有**两种形状**（issue #12）：
+ *
+ * - dsh 0.1.x：`ImageRequestPolicy`（`{ maxPixels, maxBytes }`）——宿主自己拿
+ *   ref 的宽高算投影尺寸；
+ * - dsh 0.2.x：`ImageRequestTarget`（`{ width, height, maxBytes }`）——路由方
+ *   （也就是本插件）必须先算好目标尺寸再要图，缺 `width`/`height` 会被
+ *   `validateTarget()` 直接抛错。
+ *
+ * 两种形状的字段都是必填的正整数，这里按并集声明，运行时按「先试新形状、
+ * 失败回退旧形状」处理（见 `readRequestImage`）。
+ */
+interface ImageRequestShape {
+  maxPixels?: number
+  maxBytes?: number
+  width?: number
+  height?: number
+}
+
 interface ImageAttachmentService {
   readImageRequest(
     ref: ImageAttachmentRefLike,
-    policy: { maxPixels: number; maxBytes: number },
+    shape: ImageRequestShape,
     signal: AbortSignal | undefined,
   ): Promise<{ data: Uint8Array; mediaType: string }>
+}
+
+/**
+ * 宿主 0.1.x `requestImageDimensions()` 的内联副本（`@deepseek-ai/dsh-attachment`
+ * 的 request-projection 纯函数）：保纵横比的整数投影，收敛到 `maxPixels` 以内、
+ * 不放大。与宿主逐位一致很重要——0.2.x 把 target 的宽高与字节预算一起哈希进
+ * 缓存变体身份（`requestImageVariantId`），尺寸算得不同只会多生成一份缓存变体；
+ * 而超出像素预算可能被宿主的 `assertImagesFit` 判成需要 offload。所以这里复刻
+ * 算法而不是「差不多就行」。
+ */
+function requestImageDimensions(
+  width: number,
+  height: number,
+  maxPixels: number,
+): { width: number; height: number } {
+  const scale = Math.min(1, Math.sqrt(maxPixels / (width * height)))
+  if (scale === 1) return { width, height }
+  if (width >= height) {
+    let projectedWidth = Math.max(1, Math.floor(width * scale))
+    let projectedHeight = Math.max(1, Math.round((projectedWidth * height) / width))
+    while (projectedWidth * projectedHeight > maxPixels && projectedWidth > 1) {
+      projectedWidth -= 1
+      projectedHeight = Math.max(1, Math.round((projectedWidth * height) / width))
+    }
+    return { width: projectedWidth, height: projectedHeight }
+  }
+  let projectedHeight = Math.max(1, Math.floor(height * scale))
+  let projectedWidth = Math.max(1, Math.round((projectedHeight * width) / height))
+  while (projectedWidth * projectedHeight > maxPixels && projectedHeight > 1) {
+    projectedHeight -= 1
+    projectedWidth = Math.max(1, Math.round((projectedHeight * width) / height))
+  }
+  return { width: projectedWidth, height: projectedHeight }
 }
 
 /**
@@ -111,8 +176,7 @@ interface ConnectionGate {
   requestRejection(request: { headers: Record<string, string | string[] | undefined> }): number | undefined
 }
 
-/** 本机回环主机名（含 IPv6 的带括号写法）。 */
-function isLoopbackHostname(hostname: string): boolean {
+/** 本机回环主机名（含 IPv6 的带括号写法）。 */function isLoopbackHostname(hostname: string): boolean {
   return hostname === 'localhost'
     || hostname === '::1'
     || hostname === '[::1]'
@@ -169,13 +233,120 @@ export interface Config {
   retryPolicy?: RetryPolicyConfig
 }
 
+/**
+ * settings 服务的两代形状。0.1.7 删掉了 `installSection`，改用
+ * `configure(presentation, owner)`（页面策略，表单由 loader 的 volatile 投影生成）。
+ * 两个方法都按可选声明，运行时按存在性分派，同一份代码在新旧宿主上都能装配。
+ */
+interface SettingsSectionHooks {
+  setSource: (source: () => Config) => void
+  onChange: () => void
+}
+
+interface SettingsServiceLike {
+  installSection?: (
+    owner: unknown,
+    ns: string,
+    schema: z<Config>,
+    entry: Config,
+    hooks: SettingsSectionHooks,
+  ) => void
+  configure?: (presentation: { auto?: boolean }, owner?: unknown) => () => void
+}
+
+/**
+ * 本插件在 settings 里的命名空间。
+ *
+ * dsh 0.1.7+ 由 loader 投影：`describe()` 用 `ns: entry.options.id`（profile 里
+ * 就是 `cmdgo-provider`）。Models 页回查该供应商的配置时用的正是同一个键，所以
+ * `registerConfigurableProviders` 必须报这个值；自报的 `NS` 只作为老宿主的回落。
+ */
+function settingsNamespace(ctx: Context): string {
+  const entry = (ctx.fiber as { entry?: { options?: { id?: unknown } } } | undefined)?.entry
+  const id = entry?.options?.id
+  return typeof id === 'string' && id.length > 0 ? id : NS
+}
+
+/**
+ * schema（含嵌套）是否声明了至少一个 volatile 字段。
+ *
+ * 子 schema 挂在**节点本体**的 `dict` / `inner` / `list` 上，不在 `meta` 里；
+ * 第一版写成 `meta.dict` 会永远返回 false（等于恒定误报「设置页不会显示」）。
+ */
+function hasVolatileField(schema: unknown): boolean {
+  const node = schema as {
+    meta?: { volatile?: boolean }
+    dict?: Record<string, unknown>
+    inner?: unknown
+    list?: readonly unknown[]
+  } | undefined
+  if (node === undefined || node === null) return false
+  if (node.meta?.volatile === true) return true
+  return Object.values(node.dict ?? {}).some(child => hasVolatileField(child))
+    || hasVolatileField(node.inner)
+    || (node.list ?? []).some(child => hasVolatileField(child))
+}
+
+// `.volatile()` 只存在于 `@deepseek-ai/schemastery` 3.18.3+（3.18.2 及更早既没有
+// 类型也没有运行时——裸 `schemastery` 更是永远没有）。这里按能力探测而不是按声明
+// 的 peer 最低版：声明 `^3.18.1` 只保证**装得上**，装到 3.18.1/3.18.2 时标记会
+// 静默缺失，等于设置页整块消失，所以 0.1.7+ 上必须显式报出来（见 apply()）。
+/** 标明该字段可被 dsh 0.1.7+ 的设置页渲染为可编辑表单（0.1.5 忽略该 meta）。 */
+function volatile<T extends object>(schema: T): T {
+  // 字段级 API 在实例上（`Schema.prototype.volatile`），不在工厂函数 `z` 上。
+  const mark = (schema as { volatile?: () => T }).volatile
+  return typeof mark === 'function' ? mark.call(schema) : schema
+}
+
 export const Config: z<Config> = z.object({
-  apiKeyEnv: z.string().role('credential-ref').default(DEFAULT_API_KEY_ENV),
-  baseURL: z.string().default(DEFAULT_BASE_URL),
-  maxTokens: z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER).default(DEFAULT_MAX_TOKENS),
-  defaultContextWindow: z.number().step(1).min(1).default(DEFAULT_CONTEXT_WINDOW),
-  retryPolicy: RetryPolicySchema,
-})
+  // 每个字段都必须 volatile：dsh 0.1.7 起设置页只渲染 volatile 字段
+  // （`dsh-settings` 的 `volatileForm()`），漏标 = 该字段在设置页上不存在；
+  // 这也是 0.1.5 的 `installSection` 路径与 0.1.7 的 loader 投影路径唯一能共用
+  // 的写法（0.1.5 忽略该 meta）。
+  apiKeyEnv: volatile(z.string().role('credential-ref').default(DEFAULT_API_KEY_ENV)),
+  baseURL: volatile(z.string().default(DEFAULT_BASE_URL)),
+  maxTokens: volatile(z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER).default(DEFAULT_MAX_TOKENS)),
+  defaultContextWindow: volatile(z.number().step(1).min(1).default(DEFAULT_CONTEXT_WINDOW)),
+  retryPolicy: volatile(RetryPolicySchema),
+}) as unknown as z<Config>
+
+/**
+ * volatile 配置引用的写入标记（`@deepseek-ai/cosmokit` 的
+ * `Symbol.for('cosmokit.volatile.write')`）。
+ *
+ * 刻意**不** import cosmokit：`isVolatile` 只是「这个符号在不在」的包装，而
+ * `Symbol.for` 是跨 realm / 跨 ESM-CJS 副本共享的注册表键，所以这里直接用同一个
+ * 键判定即可。好处是插件在那个包缺席（老宿主、精简安装）时依然能装配——直接
+ * import 一个可选的 peer 会让整个插件在它缺失时链接失败。
+ */
+const VOLATILE_WRITE = Symbol.for('cosmokit.volatile.write')
+
+/**
+ * 读取边界统一解引用：volatile 字段解析出来是 `{ get() }` 持有器，消费方
+ * （adapter 连接事实、凭据 ref）要的是裸值。旧宿主给裸值，原样透传。
+ *
+ * 未知键原样保留：`Object.entries` 是 `string`，直接 `as Config` 会把「其实
+ * 多带了键」这件事藏起来（`plainConfig` 在 loader/volatile-update 路径上还会
+ * 吃到宿主给的整块对象）。
+ */
+function plainConfig(config: Config): Config {
+  if (typeof config !== 'object' || config === null) return config
+  // 持有器：解引用一次（`get()` 返回的是不可变快照，直接消费即可）。
+  const write = (config as { [VOLATILE_WRITE]?: unknown })[VOLATILE_WRITE]
+  if (write !== undefined && typeof (config as { get?: () => unknown }).get === 'function') {
+    return plainConfig((config as unknown as { get: () => Config }).get())
+  }
+  // 数组整体保留形状：逐个键递归会把数组变成 `{"0":…}`，下游的
+  // `retryableCodes.some(...)` 之类会直接炸掉。
+  if (Array.isArray(config)) {
+    return config.map(entry => plainConfig(entry as Config)) as unknown as Config
+  }
+  const out: Record<string, unknown> = {}
+  for (const key of Object.keys(config)) {
+    out[key] = plainConfig((config as Record<string, unknown>)[key] as Config)
+  }
+  return out as Config
+}
 
 /** 从原始配置到已校验连接事实的唯一归一化步骤。 */
 export function resolveAdapterOptions(config: Config, scanned: readonly CommandCodeGoModel[]): CommandCodeGoConnectionOptions {
@@ -200,7 +371,10 @@ export function apply(ctx: Context, config: Config): void {
   // 实时扫描的目录放在 settings 快照之外：扫描结果不能被设置写入覆盖；
   // adapter 通过 thunk 读合并视图。
   let scanned: CommandCodeGoModel[] = []
-  let current: () => Config = () => config
+  // 首个快照就要解引用：0.1.7+ 丢给插件的 config 里 volatile 字段是 `{ get() }`
+  // 持有器（见 plainConfig）。apply 因此保持同步——cordis 不 await 插件回调，
+  // 这里一旦改成 async，它后面的注册代码就会和 fiber 的装载赛跑。
+  let current: () => Config = () => plainConfig(config)
   let cache: { raw: Config; scanned: readonly CommandCodeGoModel[]; options: CommandCodeGoConnectionOptions } | undefined
   const options = (): CommandCodeGoConnectionOptions => {
     const raw = current()
@@ -241,6 +415,15 @@ export function apply(ctx: Context, config: Config): void {
     log: (message) => { ctx.logger.info(message) },
   })
 
+  // --- 调用计量：实测「平均单次消耗」，用于估算理论剩余调用次数 ---
+  // 网关不返回调用次数，只能自己把「请求计数」与「额度差」对齐（见 meter.ts）。
+  const meter = new CallMeter({ log: (message) => { ctx.logger.info(message) } })
+  ctx.effect(() => () => { meter.dispose() })
+
+  // --- 请求用量台账：缓存读 / 写按会话聚合，供 HUD 验证缓存亲和（issue #6） ---
+  // 纯内存，进程内有效；不落盘、不含凭据。
+  const requestStats = new RequestStats()
+
   /** 取账号的 API key；池账号与主 ref 通用（只用 account.ref）。 */
   const accountKey = async (account: { ref: CredentialRef }): Promise<string | undefined> => {
     const credentials = ctx.get('credentials')
@@ -256,7 +439,10 @@ export function apply(ctx: Context, config: Config): void {
         usageReader.markMissing(account.ref)
         return undefined
       }
-      return usageReader.refresh(account.ref, key)
+      return usageReader.refresh(account.ref, key).then((snapshot) => {
+        meter.noteUsage(account.ref, snapshot.monthly.remaining)
+        return snapshot
+      })
     }).catch(() => { /* 失败原因已记录在 reader 里，UI 会显示 warning */ })
   }
 
@@ -267,7 +453,9 @@ export function apply(ctx: Context, config: Config): void {
       usageReader.markMissing(account.ref)
       return
     }
-    await usageReader.refresh(account.ref, key, { force: true }).catch(() => {})
+    await usageReader.refresh(account.ref, key, { force: true })
+      .then((snapshot) => { meter.noteUsage(account.ref, snapshot.monthly.remaining) })
+      .catch(() => {})
   }
 
   const resolveApiKey = async (): Promise<string> => {
@@ -349,7 +537,7 @@ export function apply(ctx: Context, config: Config): void {
   }
 
   /** 客户端可见的状态快照（绝不携带 API key 明文）。 */
-  async function statusSnapshot(): Promise<{
+  async function statusSnapshot(forSessionId?: string): Promise<{
     provider: string
     credentialRef: string
     credentialConfigured: boolean
@@ -373,6 +561,10 @@ export function apply(ctx: Context, config: Config): void {
       /** 该账号的额度快照；首次轮询时可能尚未就绪。 */
       usage?: UsageStatus
     }>
+    /** 实测调用计量：平均单次消耗 → 理论剩余调用次数。 */
+    meter: MeterSnapshot
+    /** 缓存读 / 写台账（按会话聚合，见 request-stats.ts）。 */
+    cache: RequestStatsView
     /** 最近一次目录同步的错误；为空表示目录已就绪。 */
     catalogError?: string
   }> {
@@ -423,6 +615,8 @@ export function apply(ctx: Context, config: Config): void {
       ...(catalogError === undefined ? {} : { catalogError }),
       login: login.status,
       activeAccounts: pool.activeCount(now),
+      meter: meter.snapshot(),
+      cache: requestStats.view(forSessionId),
       accounts: rows,
     }
   }
@@ -477,6 +671,9 @@ export function apply(ctx: Context, config: Config): void {
         }
         const pathname = (req.url ?? '/').split('?')[0].replace(/\/+$/, '')
         const action = pathname.slice('/api/cmdgo'.length) || '/'
+        // 会话头部传来的 sessionId：只用于把缓存台账定位到「本会话」。
+        const query = (req.url ?? '').split('?')[1] ?? ''
+        const forSessionId = new URLSearchParams(query).get('sessionId') ?? undefined
         // --- 浏览器信任 / 鉴权闸门 ---
         // 这些路由此前既无鉴权也不校验 Origin/Content-Type：恶意页面能用
         // CORS 安全列表类型（text/plain，不触发预检）跨站 POST，静默触发
@@ -506,7 +703,7 @@ export function apply(ctx: Context, config: Config): void {
         }
         try {
           if (req.method === 'GET' && (action === '/status' || action === '/')) {
-            sendJson(rawRes, 200, { ok: true, ...(await statusSnapshot()) })
+            sendJson(rawRes, 200, { ok: true, ...(await statusSnapshot(forSessionId)) })
             return
           }
           if (req.method === 'POST' && action === '/login') {
@@ -587,17 +784,71 @@ export function apply(ctx: Context, config: Config): void {
   // --- 图像输入：把 harness 的附件引用解析成网关要的 data URL ---
   // 附件服务是可选的：没有它时适配器会把图片降级成占位文字，绝不静默丢图。
   const requestImageEncoding = { maxPixels: DEFAULT_REQUEST_IMAGE_PIXELS, maxBytes: DEFAULT_REQUEST_IMAGE_BYTES }
+  // 图片读取失败每个 attachmentId 只告警一次：同一张图会在重试/续写里反复出现，
+  // 刷屏没有意义；但一条都不发，用户就只能靠模型念占位文字来发现视觉挂了（#12）。
+  const imageWarned = new Set<string>()
+
+  /**
+   * 按宿主版本选 `readImageRequest` 的第二参数（issue #12）：
+   *
+   * - 0.2.x 要 `ImageRequestTarget`（`{ width, height, maxBytes }`）：用宿主同一套
+   *   `requestImageDimensions()` 几何从 ref 投影出目标尺寸，`validateTarget()` 才放行；
+   * - 0.1.x 要 `ImageRequestPolicy`（`{ maxPixels, maxBytes }`）：宿主自己投影。
+   *
+   * 运行时无法可靠探测宿主版本（0.2.x 的类型在旧 peer 里不存在），所以先发新
+   * 形状、`validateTarget` 拒了再回退旧形状——两侧各只走一次，结果按 ref 缓存，
+   * 不会在每次请求里反复试错。
+   */
+  const shapeCache = new Map<string, ImageRequestShape>()
+  const readRequestImage = async (
+    attachments: ImageAttachmentService,
+    ref: ImageAttachmentRefLike,
+  ): Promise<{ data: Uint8Array; mediaType: string }> => {
+    const cached = shapeCache.get(ref.attachmentId)
+    if (cached !== undefined) return attachments.readImageRequest(ref, cached, undefined)
+    const target: ImageRequestShape = {
+      ...requestImageDimensions(ref.width, ref.height, requestImageEncoding.maxPixels),
+      maxBytes: requestImageEncoding.maxBytes,
+    }
+    try {
+      const projected = await attachments.readImageRequest(ref, target, undefined)
+      shapeCache.set(ref.attachmentId, target)
+      return projected
+    } catch (error) {
+      // 回退旧形状前先看新形状是不是真的被拒了：其它错误（附件缺失、解码失败）
+      // 在旧宿主上同样会失败，不该再试一次。判据用 0.2.x validateTarget 的
+      // 实际报错文本（"Image request width must be a positive integer."）。
+      const message = error instanceof Error ? error.message : String(error)
+      if (!/Image request (width|height|maxBytes)/.test(message)) throw error
+      const legacy: ImageRequestShape = { ...requestImageEncoding }
+      const projected = await attachments.readImageRequest(ref, legacy, undefined)
+      shapeCache.set(ref.attachmentId, legacy)
+      return projected
+    }
+  }
 
   /** 读取一份附件的请求版本并编码成 `data:<mediaType>;base64,<bytes>`。 */
   const resolveImage: ImageResolver = async (block) => {
     const attachments = ctx.get('attachments') as ImageAttachmentService | undefined
     if (attachments === undefined) return undefined
-    const projected = await attachments.readImageRequest(
-      block.attachment,
-      requestImageEncoding,
-      undefined,
-    )
-    return `data:${projected.mediaType};base64,${Buffer.from(projected.data).toString('base64')}`
+    try {
+      const projected = await readRequestImage(attachments, block.attachment)
+      return `data:${projected.mediaType};base64,${Buffer.from(projected.data).toString('base64')}`
+    } catch (error) {
+      // 占位文字仍由协议层给出（半截成功不能被翻成整轮失败），但原因必须留下：
+      // 这次 issue 就是靠模型念出占位文字才定位到根因的。
+      const message = error instanceof Error ? error.message : String(error)
+      const id = String(block.attachment.attachmentId)
+      if (!imageWarned.has(id)) {
+        imageWarned.add(id)
+        ctx.logger.warn(
+          '[cmdgo] 附件 %s 的请求图像读取失败，本轮以占位文字替代：%s',
+          id.slice(0, 23),
+          message,
+        )
+      }
+      throw error
+    }
   }
 
   const adapter = new CommandCodeGoAdapter({
@@ -607,15 +858,37 @@ export function apply(ctx: Context, config: Config): void {
     poolSize: () => Math.max(1, pool.size),
     onKeySuccess: async (apiKey) => {
       const account = await accountForKey(apiKey)
-      if (account !== undefined) pool.reportSuccess(account)
+      if (account !== undefined) {
+        pool.reportSuccess(account)
+        meter.noteCall(account.ref)
+        return
+      }
+      // 未入池（池为空时的主 ref / env key）：与 /status 的合成行同 ref 记账。
+      meter.noteCall(currentRef())
     },
     onKeyFailure: async (apiKey, message) => {
       const account = await accountForKey(apiKey)
       if (account !== undefined) pool.reportFailure(account, message)
     },
+    // 每次完成的请求都把用量（含缓存读 / 写）记进台账：HUD 用它能直接看出
+    // 缓存有没有命中（issue #6 的补充诉求）。
+    onRequestUsage: (usage) => { requestStats.record(usage) },
+    // 网关判「某个 tool-call 缺结果」时的自愈：丢掉它重发，让卡死的会话能继续
+    // （issue #5）。这条日志是用户判断「为什么这一轮重试了」的唯一线索。
+    onRepair: (info) => {
+      ctx.logger.warn(
+        '[cmdgo] 请求形状自愈：网关报缺工具结果，丢掉 %s 后重试（model=%s）',
+        info.toolCallIds.join(', '),
+        info.model,
+      )
+    },
   })
   ctx.llm.registerConfigurableProviders([
-    { provider: PROVIDER, displayName: 'Command Code Go', settingsNs: NS, settingsPath: [] },
+    // 命名空间必须跟 dsh 0.1.7+ 的 settings 投影一致：那一代 `describe()` 用
+    // `ns: entry.options.id`（profile 里的 `cmdgo-provider`），而不是插件自报的
+    // `cmdgo`——两者不一致时 Models 页按 settingsNs 回查配置会找不到（issue #8
+    // 的第三节）。老宿主上 entry 不存在，回落到自报 NS。
+    { provider: PROVIDER, displayName: 'Command Code Go', settingsNs: settingsNamespace(ctx), settingsPath: [] },
   ])
   const registration = ctx.llm.registerAdapter([PROVIDER], adapter)
   let registeredPolicy = options().retryPolicy
@@ -626,14 +899,57 @@ export function apply(ctx: Context, config: Config): void {
     registeredPolicy = policy
   }
 
-  // dsh 0.1.5 起 settings 区块改为服务方法 `ctx.settings.installSection`，
-  // 必须在注入 settings 服务的回调里注册（旧版是顶层函数 installSettingsSection）。
+  // dsh 0.1.7+ 的 loader 会在 volatile 配置被提交后向拥有者 fiber 派发
+  // `loader/volatile-update`。settings 的 volatile 快照是**原地更新**的稳定引用
+  // （config 对象身份不变），所以插件里按身份做键的 `options()` 缓存永远不会自己
+  // 失效——不监听就会出现「设置页改了值但不生效」。`ensureRegistrationFacts` 顺带
+  // 承担重读（retryPolicy 变了要重新注册路由）。旧宿主不发这个事件，监听是空转。
+  // 事件名按字符串走 cordis 的运行期事件总线：0.1.7 的 Events 表里有它，旧宿主的
+  // 类型里没有，写死字符串 + 断言即可，不必为这个可选事件抬高类型下限。
+  ;(ctx as unknown as { on: (event: string, listener: () => void) => void })
+    .on('loader/volatile-update', () => {
+      ensureRegistrationFacts()
+    })
+
+  // settings 区块注册：两代 API 都要支持，而且都必须在注入回调里注册
+  // （旧版是顶层函数 installSettingsSection）。
+  //
+  // - dsh 0.1.5 / 0.1.6：`settings.installSection(owner, ns, schema, entry, hooks)`
+  //   —— 由插件主动装一个区块，ns 由插件自报。
+  // - dsh 0.1.7+：`installSection` 已被删除。settings 翻转为「投影 loader 配置」：
+  //   带 `.volatile()` 的字段由 `volatileForm()` 渲染成可编辑表单，命名空间键是
+  //   **entry id**（`entry.options.id`，即 profile 里的 `cmdgo-provider`），而不是
+  //   插件自报的 NS。因此这里改用 `configure({ auto: false }, ctx.fiber)`，并让
+  //   `registerConfigurableProviders` 的 settingsNs 跟随 entry id。
   ctx.inject(['settings'], (settingsCtx) => {
-    settingsCtx.settings.installSection(ctx, NS, Config, config, {
-      setSource: (source) => {
-        current = source
-      },
-      onChange: ensureRegistrationFacts,
+    // cordis 注入的服务既在 `get()` 表里也挂成访问器；两条都试，任一条可用即可。
+    // 两条都拿不到时不注册（而不是抛错）：一次注入竞态不该炸掉整个插件装配。
+    const settings = (settingsCtx.get('settings') ?? settingsCtx.settings) as SettingsServiceLike | undefined
+    if (settings === undefined) {
+      ctx.logger.warn('[cmdgo] settings 服务不可用，设置页区块本次未注册')
+      return
+    }
+    settingsCtx.effect(() => {
+      if (typeof settings.installSection === 'function') {
+        // 老路：0.1.5/0.1.6 的主动安装。ns 用自报值（那代 describe() 也用这个键）。
+        settings.installSection(ctx, NS, Config, config, {
+          setSource: (source) => {
+            current = () => plainConfig(source())
+          },
+          onChange: ensureRegistrationFacts,
+        })
+        return () => {}
+      }
+      if (typeof settings.configure !== 'function') return () => {}
+      // 新路：只声明页面策略，表单由 loader 投影产生（见上）。
+      const dispose = settings.configure({ auto: false }, ctx.fiber)
+      // 配置目录里没有 volatile 字段时设置页会整块消失——0.1.7 起最常见的
+      // 故障形态就是「插件看着正常、设置页没了且 stderr 无输出」。显式报错，
+      // 别让它再静默。
+      if (!hasVolatileField(Config)) {
+        ctx.logger.error('[cmdgo] Config 没有任何 volatile 字段，设置页不会显示该区块（dsh 0.1.7+ 的投影契约）')
+      }
+      return dispose
     })
   })
 
@@ -724,19 +1040,40 @@ export function apply(ctx: Context, config: Config): void {
    * 「0 个模型」，而 dsh 会把 0 模型的供应商分组整个过滤掉。
    */
   async function sync(): Promise<void> {
-    const entries = await fetchGoModels()
+    // 目录只拉一次、且**不过滤**：官方表格到货后要能用它的档位判据重新筛选，
+    // 而预先过滤掉的模型无法再捞回来（#7）。
+    const all = await fetchAllModels()
+    if (all.length === 0) {
+      throw new Error('provider listing is empty; keeping the previous catalog')
+    }
+    let entries = selectGoModels(all)
     if (entries.length === 0) {
       throw new Error('no Go models found; keeping the previous catalog')
     }
     publish(toScanned(entries))
-    // effort 元数据尽力而为：慢或被墙都不影响已经可用的模型列表。
+    // effort 与档位来自同一张官方表，一次抓取同时得到两者。
+    // 尽力而为：慢或被墙都不影响已经可用的模型列表。
     let efforts: Map<string, string[]> | undefined
+    let plans: Map<string, boolean> | undefined
     try {
-      efforts = await fetchCatalogEfforts()
+      ({ efforts, plans } = await fetchCatalog())
     } catch (error) {
       ctx.logger.warn('[cmdgo] effort catalog scan failed: %s', error instanceof Error ? error.message : String(error))
     }
-    if (efforts !== undefined) publish(toScanned(entries, efforts))
+    // 官方 `Min plan` 列是档位的权威判据：既能把静态规则漏掉的补回来
+    // （被官方升档的模型，如 muse-spark-1.3-contributor），也能把降档的移出去，
+    // 无需等插件发版。
+    if (plans !== undefined) {
+      const overlaid = selectGoModels(all, plans)
+      if (overlaid.length === 0) {
+        ctx.logger.warn('[cmdgo] 官方档位表把所有模型都判为非 Go，沿用静态规则结果')
+      } else {
+        entries = overlaid
+        publish(toScanned(entries, efforts))
+      }
+    } else if (efforts !== undefined) {
+      publish(toScanned(entries, efforts))
+    }
     // 目录出现快照未知的模型时，才补拉实时模态注册表。
     const live = await ensureModalities(entries.map(entry => entry.id))
     if (live !== undefined) publish(toScanned(applyModalities(entries, live), efforts))

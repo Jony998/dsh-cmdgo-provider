@@ -14,10 +14,7 @@ Command Code 的订阅分两种：
 ## 安装
 
 ```sh
-# npm（推荐）
-dsh plugin add dsh-cmdgo-provider
-
-# 或从 GitHub 安装
+# 从 GitHub 安装 （推荐）
 dsh plugin add github:Ajwyunsx/dsh-cmdgo-provider
 ```
 
@@ -33,7 +30,10 @@ dsh plugin add github:Ajwyunsx/dsh-cmdgo-provider
   1. 第一个选项是**登录地址**——点击「生成登录地址」，host 在 `127.0.0.1:5959..5968` 起本机回调服务器，拼出 `https://commandcode.ai/studio/auth/cli?callback=…&state=…`；
   2. 「打开登录页」→ 浏览器完成授权；
   3. Studio 页面 POST `{apiKey, state, userId, userName, keyName}` 回本机 `/callback`，state 校验通过后 API Key 自动写入凭据存储（默认 `COMMANDCODE_API_KEY`），面板显示等待回调 → 已登录。
-- **HTTP API**：`GET /api/cmdgo/status`、`POST /api/cmdgo/login|cancel|logout`、`POST /api/cmdgo/account/toggle|remove`、`POST /api/cmdgo/usage/refresh`。
+- **右上角额度 HUD**：会话头部右侧的紧凑胶囊显示「最紧的那条额度」+ 账号数，点开是全部账号的额度浮层，并可直接「＋ 添加账号」——见 [右上角额度 HUD](#右上角额度-hud070)。
+- **缓存台账**：HUD 里展示每次请求的缓存读 / 写 token 与命中率（按会话聚合）——见 [会话标识与缓存台账](#会话标识与缓存台账090)。
+- **请求自愈**：历史里出现网关认为「缺工具结果」的形状时，自动丢掉被点名的调用后用**同一个账号**重发一次，会话不会被永久卡死——见 [工具调用双射与请求自愈](#工具调用双射与请求自愈090)。
+- **HTTP API**：`GET /api/cmdgo/status`（可带 `?sessionId=` 取本会话缓存台账）、`POST /api/cmdgo/login|cancel|logout`、`POST /api/cmdgo/account/toggle|remove`、`POST /api/cmdgo/usage/refresh`。
 
 ## 多账号池（0.2.0+）
 
@@ -49,9 +49,13 @@ dsh plugin add github:Ajwyunsx/dsh-cmdgo-provider
 
 | 行 | 含义 | 展示 |
 | --- | --- | --- |
-| `5H` | 5 小时滚动窗口 | 已用 / 上限、占用百分比、重置倒计时 |
+| `5H` | 5 小时滚动窗口 | **剩余额度（美元）**、已用 / 上限、占用百分比、重置倒计时 |
 | `周` | 每周滚动窗口 | 同上 |
-| `月` | 月度额度 | 已用 / 套餐总额、账单日重置时间 |
+| `月` | 月度额度 | **剩余额度（美元）**、已用 / 套餐总额、账单日重置时间 |
+
+每行在百分比**左侧**显示剩余美元额度（`剩$0.60 80.0%`）：百分比回答"用了多少"，
+这一列回答"还剩多少"，浮层里也靠它保留美元信息。剩余额度缺失时该列整体不渲染，
+不会出现 `剩$—`。
 
 - 接口：`GET /alpha/billing/credits`（月度池 + 两个窗口 `{used, cap, exceeded, resetAt}`）、
   `GET /alpha/billing/subscriptions`（套餐 id / 状态 / 账单周期）、`GET /alpha/whoami`（展示名）。
@@ -62,6 +66,109 @@ dsh plugin add github:Ajwyunsx/dsh-cmdgo-provider
 - **缓存**：按账号缓存 60s，`/status` 只读缓存并在后台补刷新，2.5s 的前端轮询不会打到网关；
   「刷新额度」/「刷新全部额度」按钮走 `POST /api/cmdgo/usage/refresh` 立即拉取。
 - 池为空但主 ref 有 key 时，也展示一行只读的额度（无启停/移除按钮）。
+
+## 右上角额度 HUD（0.7.0+）
+
+不用进设置页也能盯着额度：会话头部右侧（内置工具按钮的右边）多一个紧凑胶囊，
+点开就是全部账号的额度面板。
+
+- **胶囊**（槽 `conversation.session.header.utilities`，`order` 最大 → 最靠右）：
+  显示健康点 + `CC` + 「最紧的那条额度」+ **全部账号合计剩余**（`Σ$…`）+
+  **理论调用次数**（`≈n次`）+ 账号数（`×n`）。「最紧」= 跨所有账号、跨 `5H` / `周` / `月`
+  取已用占比最高的那条——也就是最先卡住你的那条；占用 ≥70% 转黄、≥90% 转红。
+  账号池为空时整个胶囊不渲染，不留空位。
+- **面板**（槽 `shell.overlay`）：顶部是**合计剩余**（全部账号相加：月 / `5H` / 周）与
+  **理论调用次数**；下面逐账号列出名字、状态（`冷却中` / `已停用` / `缺凭据` / `fail×n`）
+  与 5H / 周 / 月三条额度（复用设置页的额度组件；浮层窄，隐藏「已用 / 上限」那一列，
+  但每行百分比**左侧保留剩余美元额度**并显示重置倒计时）。面板是帧级浮层，
+  不受会话头部溢出与层叠上下文影响；`Esc` 或点击面板外关闭。
+- **添加账号**：面板内「＋ 添加账号」直接发起 OAuth——生成登录地址 → 打开登录页 →
+  回调自动入池，新账号的额度随下一轮轮询出现，不用来回切设置页。
+  「刷新全部」走 `POST /api/cmdgo/usage/refresh`。
+- **数据面不变**：复用 `GET /api/cmdgo/status`，15s 轮询；宿主按账号缓存 60s，
+  因此轮询不会打到网关。胶囊只读共享快照，不额外发请求。
+- 深浅色主题都跟随 `--dsw-alias-*` 变量（带上浅色兜底），不写死颜色。
+
+## 调用计量与「理论调用次数」（0.8.0+）
+
+网关**只返回 credit 余额**（美元计价）和 `5H` / 周窗口的 `{used, cap}`，**没有任何
+"调用次数"概念**（见 `usage.ts`）。所以"还能调几次"不能拍一个单价，只能自己测：
+
+- **计数**：adapter 的 `onKeySuccess`（网关已接受该请求，恰好一次/请求）+1；
+  HTTP 失败 / 被拒的请求不计。
+- **归因**：每次额度快照刷新时比较该账号 `monthly.remaining` 的变化。**只有该区间内
+  确实有本插件的调用时**，才把这段额度下降算作这些调用的消耗——这样你在外部用
+  `cmd` CLI 产生的消耗不会被算进来，否则单次成本会被显著抬高。
+  额度**上升**（账单重置 / 购买额度）只更新基线，并把待归因的调用留到下一区间。
+- **估算**：`平均单次消耗 = 归因消耗 / 归因调用数`；`理论调用次数 = 合计剩余额度 ÷ 平均单次消耗`。
+- **样本门槛**：至少 2 个有效样本且累计 ≥3 次归因调用才给数字；不够时面板显示
+  「样本不足 —— 已计 N 次调用 · M 个额度样本」，**绝不编造一个单价**。
+  宿主还是 0.7.x 或更早时（无 `meter` 字段）面板显示"需要宿主 0.8.0"。
+- **跨重启保留**：计数、基线与样本落在 `~/.dsh/cmdgo-meter.json`，重启不清零。
+- **口径提醒**：不同模型 / 上下文长度 / 思考强度的单次消耗差异很大，所以这是
+  **理论上限**（按你近期的实测均值推算），不是承诺值。
+
+## 会话标识与缓存台账（0.9.0+）
+
+上游网关对 `x-session-id` 是**认格式**的（同类适配器里缺会话头会直接
+`400 MissingSessionID`），而它决定的是**会话级缓存亲和**：同一个会话的续写 /
+重试复用上游缓存（系统提示与前缀不必重新计费），不同会话不该互相同一条缓存。
+
+**0.8.x 及更早的问题（#6）**：发出去的是 `cli-<ISO 时间戳>`——既没有官方 CLI 的
+`sess_` 字头、形状也不同，而且是**整进程一个常量**，把互不相干的对话钉到同一个
+缓存群。官方 CLI 的 bundle 里是：
+
+```js
+const generateSessionId = () => `sess_${randomUUID().replace(/-/g, '').substring(0, 16)}`
+```
+
+**0.9.0 起**：
+
+- 形状对齐官方：`sess_<16 位小写十六进制>`；
+- **按会话派生**：`sess_ + sha256(harness sessionId) 前 16 位`。同一个对话的续写 /
+  重试 / 重发是**同一个 id**（缓存亲和保住了），不同对话互不相同；
+- harness 没盖会话身份时（一次性调用）退回进程级常量，保持 CLI 的"一次进程一个 id"语义。
+
+**缓存台账**（同步解决 #6 的补充诉求）：此前插件只把 usage 喂给 token 计量，
+用户看不到缓存到底有没有命中，也就无法验证上面的对齐是否生效。现在每次完成的请求
+都会把 `cacheReadTokens` / `cacheWriteTokens` 记进内存台账（`request-stats.ts`）：
+
+- **胶囊**：本会话有缓存数据时多一个 `⤢NN%` 命中指示器（它就长在会话头部，天然是"本会话"）；
+- **面板**：多一行「缓存台账」——本会话一行（`N 次请求 · 输入 … · 缓存读 … · 缓存写 … · 命中 NN%`）、
+  最近一次请求的模型与时间、进程内累计、以及最近几个会话的对比；
+- **不编数字**：网关不报缓存字段时显示「网关未报缓存字段」，命中率分母只算真的报了缓存的请求；
+  宿主是旧版（无 `cache` 字段）时显示「需要宿主 0.9.0」；
+- 会话只以 8 位哈希标签出现，完整 sessionId 不出现在快照里；台账纯内存、不落盘、含上限淘汰。
+
+## 工具调用双射与请求自愈（0.9.0+）
+
+请求历史兼容两种工具结果格式：当前 DSH 的独立 `role: 'tool'` 消息，以及旧版嵌在
+用户内容中的 `tool-result` 块。配对前先统一格式，保留调用 ID、错误状态和图片内容。
+否则独立结果会被误当作普通用户文字，对应的历史工具调用又被孤儿过滤删除，导致
+模型看到的工具历史失真，可能只输出“准备调用工具”的说明就结束。此修复与 0.9.2
+的空回合守卫互补：已经输出正文的提前结束不会触发空回合守卫。
+
+网关对请求形状有一条**硬校验**：assistant 消息里的每个 `tool-call` 必须**恰好**有
+一条同 id 的 `tool-result`；不满足就整轮
+`{"type":"error","error":{"type":"server_error","message":"Tool result is missing for tool call …"}}`
+（不带 `finish-step`）。麻烦之处在于：坏形状**写在历史里**，于是之后每一轮请求都会
+把它重发一遍——会话就永久卡死了（#5 的现场：并行读多张图那一轮的调用 id 撞了）。
+
+0.9.0 把这条不变量修在**发出之前**，并加了一条兜底：
+
+1. **严格双射**：没有结果的孤儿调用丢掉（0.6.3 已有）、没有调用的孤儿结果也丢掉、
+   同一个 id 两侧都只发一次。三件事合起来，请求里不可能再出现"缺结果"的形状。
+2. **流内 id 唯一化**：网关不给 id 时按块下标合成（`call-<index>`）；同一个 id 连发两次
+   且载荷完全相同 → 判定为重复投递，**丢掉**（不让工具被执行两次）；载荷不同 →
+   追加 `-2` 后缀区分，保住这次真实调用。harness 的组装器是**按块下标**组装的，
+   所以同 id 的两个块会长成两个同 id 的调用、两个同 id 的结果——正是网关报错的形状。
+3. **自愈重试**：万一还是被网关点名（例如网关记的 id 与我们发的不一致），
+   adapter 会把被点名的 id 从请求里**两侧一起丢掉**后用**同一个账号**重发一次
+   （不切账号 → 不烧别的账号额度；不消耗故障转移预算），并通过
+   `onRepair` 记一条 `[cmdgo] 请求形状自愈：…` 日志。
+   只对**这一轮真的发出去了的调用**生效：点名我们没发过的 id 时不做无谓重发。
+4. **不重放半截回答**：已经流出内容后才出错时照旧直接失败——自愈只发生在"一个字都没发出去"的请求上。
+5. 被丢掉的结果里嵌的图片也一并不发（否则会冒出一张没有上下文的图）。
 
 ## 多模态 / 图像输入（0.6.0+）
 
@@ -82,8 +189,18 @@ harness 见到「声明了模态且不含 image」就会把图片换成占位文
 
 **传输**：图片按官方 CLI 的网关形态发送——`{type:'image', image:'data:<mime>;base64,…'}`
 （不是 Anthropic 的 `source` 包装；网关会把它归一化成 `{type:'file', mediaType, data}`）。
-harness 的图像块是附件引用，因此经 `attachments.readImageRequest(ref, {maxPixels: 640000, maxBytes: 1 MiB})`
-取请求版本再编码；附件服务缺席或读取失败时降级为显式占位文字，**绝不静默丢图**。
+harness 的图像块是附件引用，经 `attachments.readImageRequest(ref, shape)` 取请求版本再编码。
+`shape` 按宿主版本分派（0.9.4+，issue #12）：
+
+- **dsh 0.2.x** 要 `ImageRequestTarget`（`{width, height, maxBytes}`）：插件用与宿主
+  逐位一致的 `requestImageDimensions()` 几何把附件引用投影成目标尺寸再要图——
+  0.9.3 及之前传旧 policy 形状会被 `validateTarget()` 拒掉，所有图片静默降级成
+  `[image omitted: … could not be read]`；
+- **dsh 0.1.x** 要 `ImageRequestPolicy`（`{maxPixels, maxBytes}`）：新形状被 validate
+  拒时自动回退旧形状（按 attachmentId 记忆，不反复试错）。
+
+附件服务缺席或读取失败时降级为显式占位文字，**绝不静默丢图**；读取失败另留一条
+warn 日志（每个附件一次，带原始错误信息），不再只能靠模型念占位文字定位。
 工具结果里内嵌的图片按 harness 自己的递归口径取出，跟在 tool 消息后以单独一条 user 消息发送。
 
 **实测**：`moonshotai/Kimi-K2.5`、`Qwen/Qwen3.8-Flash` 对 6 种纯色图 6/6 正确识别。
@@ -152,7 +269,17 @@ DSH 运行期间打开一个恶意页面，它就能静默调用：
 
 ## 协议实现
 
-请求信封与流式解析对齐官方 CLI（`x-command-code-version`、NDJSON 事件流 text-delta / reasoning-delta / tool-call / finish-step）。请求指纹完整复刻官方 `cmd` CLI（v1.31.0 实测还原）：`User-Agent: commandcode/<version>` + `x-command-code-version` / `x-cli-environment: production` / `x-taste-learning` / `x-session-id` / `x-project-slug`，反代流量与 CLI 本体在网关上不可区分，参考了 [MAXeaglet/commandcode-proxy](https://github.com/MAXeaglet/commandcode-proxy)、[synthetic-coworkers/cmdcode2api](https://github.com/synthetic-coworkers/cmdcode2api) 与 [jiesou/dsh-commandcode-go-provider](https://github.com/jiesou/dsh-commandcode-go-provider)。
+请求信封与流式解析对齐官方 CLI（`x-command-code-version`、NDJSON 事件流 text-delta / reasoning-delta / tool-call / finish-step）。请求指纹对齐官方 `cmd` CLI（v1.31.0 实测还原）：`User-Agent: commandcode/<version>` + `x-command-code-version` / `x-cli-environment: production` / `x-taste-learning` / `x-project-slug`，反代流量与 CLI 本体在网关上不可区分，参考了 [MAXeaglet/commandcode-proxy](https://github.com/MAXeaglet/commandcode-proxy)、[synthetic-coworkers/cmdcode2api](https://github.com/synthetic-coworkers/cmdcode2api) 与 [jiesou/dsh-commandcode-go-provider](https://github.com/jiesou/dsh-commandcode-go-provider)。
+
+> 一处**更正**（#6）：0.8.x 及更早把 `x-session-id` 发成 `cli-<时间戳>` 形状，与官方 CLI
+> 的 `sess_<16 hex>` 不符 —— 此前 README 声称的"完整复刻"在这一项上并不成立。
+> 0.9.0 起按官方形状、按会话派生（见 [会话标识与缓存台账](#会话标识与缓存台账090)）。
+
+测试：`node scripts/smoke-protocol.mjs`（工具双射 / 流内 id / usage / session id 形状）、
+`node scripts/smoke-repair.mjs`（自愈重试端到端，含假网关）、
+`node scripts/smoke-request-stats.mjs`（缓存台账聚合）、
+`node scripts/smoke-meter.mjs`（调用计量）、`node scripts/smoke-client.mjs`（客户端 bundle 渲染）。
+`npm run smoke` 一次跑完。
 
 ## 配置
 
@@ -163,7 +290,32 @@ DSH 运行期间打开一个恶意页面，它就能静默调用：
 | `maxTokens` | `64000` | 单次输出上限 |
 | `defaultContextWindow` | `1000000` | 模型无精确上下文时的兜底 |
 
+## Go 档位判定：两层（0.9.1+）
+
+哪些模型属于 Go 档由**两层**共同决定，单靠任何一层都不够：
+
+| 层 | 判据 | 作用 | 弱点 |
+| --- | --- | --- | --- |
+| 快速基线 | `isGoModel()` 的静态规则：开源供应商收录、premium 品牌排除、再加一张很短的例外表 | 不需要额外网络，目录一到就能发布 | 会过期——它曾把例外写死在 `muse-spark-1.2-contributor`，官方升到 1.3 后就静默漏掉了（#7） |
+| 权威覆盖 | 官方表 `models.md` 的 **`Min plan` 列**（插件本来就为 reasoning efforts 在拉这张表） | 表到货后作为**覆盖**生效，**双向**：能补回被官方升档的，也能移除被降档的 | 表里没有的 id 不参与判定 |
+
+设计要点：
+
+- **目录只拉一次且不过滤**，保留完整列表。否则被基线预先排除的模型永远无法被覆盖层补回来。
+- 覆盖层在 effort 元数据同一次抓取里得到（同一张表），所以**不增加网络请求**。
+- 仍然**先发布基线结果**、再叠加覆盖：快速路径不受影响，冷启动不会因为等表而空目录
+  （见 #4 的注册竞态）。
+- 表里没有的 id 回退到基线；`Min plan` 为 `GOAT and above` / `Pro and above` / `Max`
+  都不算 Go（`GOAT` 靠 `\b` 词边界排除，不会被 `go` 前缀误匹配）。
+
+实测对齐（0.9.1，官方表 45 个 Go 档模型）：插件选择与官方表**集合完全一致，0 漏 0 误**。
+
 ## 排错
+
+- **某个官方标记为 Go 的模型不在列表里**（#7 这类）：先看它是否已升到官方表的
+  `Min plan` 列。基线例外表是硬编码的，覆盖层才是自动跟随的那一层——若官方表已标 Go
+  而仍不显示，说明该模型 id 不在 `/provider/v1/models` 列表里（表里有、接口没有），
+  此时插件无法收录。
 
 - **重启后模型选择器里没有 Command Code Go，刷新页面就恢复**（#4）：注册竞态。
   `apply()` 注册 adapter 时目录还是空的（首扫是异步的），而客户端的
@@ -199,6 +351,56 @@ DSH 运行期间打开一个恶意页面，它就能静默调用：
   中断时常见），从源头避免这类请求。真截断仍报 `STREAM_CLOSED`，但会带上收到的
   事件数便于诊断。错误分类为 `INVALID_REQUEST` 的请求**不会**触发账号故障转移，
   避免拿一个必然失败的请求去烧其它账号的额度。
+
+- **`Tool result is missing for tool call …`，而且之后每一轮都秒失败**（#5）：坏形状
+  写在历史里，每轮重发。0.9.0 起有两层防护：发出前保证工具调用 / 结果严格双射
+  （孤儿调用、孤儿结果、重复 id 全部处理掉），以及被网关点名时的**同账号自愈重试**
+  （丢掉被点名的调用后重发，日志里会出现 `[cmdgo] 请求形状自愈：…`）。
+  若你看到重试后仍然失败，把那条日志和当时的工具调用一起反馈。
+
+- **连续多步工具调用中途停住：模型输出一句「读取下一行。」之类的说明就直接结束，
+  界面显示完成**（#10）：DSH 0.2.x 交给插件的历史用的是**独立 `role: 'tool'` 消息**
+  （带 `toolCallId`），而 0.9.2 及之前只认旧版嵌在 user 内容里的 `tool-result` 块——
+  结果被降级成普通 user 文本、对应的历史 `tool-call` 又被孤儿过滤删掉，模型看到的
+  工具历史是坏的，于是提前收尾。0.9.3 起在配对前先把独立消息归一化成内部表示
+  （调用 id、错误状态、图片内容都保留），两种格式等价；与 0.9.2 的空回合守卫互补
+  （本例已有正文，不触发 `EMPTY_RESPONSE`）。详见
+  [工具调用双射与请求自愈](#工具调用双射与请求自愈090)。
+
+- **「模型什么都没说，这一轮就结束了」**（#9）：网关 `HTTP 200` 且流正常以
+  `finish-step` / `finish` 结束，但整轮里既没有正文、也没有工具调用（只有
+  `reasoning-delta`，或干脆只有终态事件）。旧行为是把这一轮当**成功**返回，宿主
+  收下一个空回合，`dsh-llm-retry` 也就没有介入的机会（它只对失败码重试）。
+  0.9.2 起这一格抛 `EMPTY_RESPONSE`（该码本来就在 DSH 默认可重试集合里），
+  于是宿主会重试；判定口径比宿主自己的 `chunkHasVisibleText` 更严——**reasoning
+  不算可见输出**，因为只有思考、没有正文也没有工具调用的回合交付不了任何可用内容。
+  已经流出的 reasoning 保留（真实内容不回收），只是不再产出 `finish`。
+
+- **设置页整块消失（「设置 → CommandCode Go」不见了，stderr 也没有报错）**（#8）：
+  dsh **0.1.7** 删掉了 `settings.installSection`，而老代码无保护地调用它——那个
+  throw 会被 cordis 的 inject 回调静默吞掉，于是插件表面一切正常、设置页却没了。
+  0.9.2 起两代契约都支持：0.1.5/0.1.6 走 `installSection`，0.1.7+ 走
+  `configure({ auto: false })` + schema 上的 `volatile` 标记（那一代的设置页只渲染
+  volatile 字段）。同时把供应商注册的 `settingsNs` 改成 **loader entry id**
+  （`cmdgo-provider`，与 0.1.7 的 `describe()` 同键），并监听
+  `loader/volatile-update` 让「设置页改了配置要生效」成立。
+  ⚠️ `volatile` 需要 `@deepseek-ai/schemastery` **3.18.3+**（3.18.2 及更早既没有
+  类型也没有运行时）。若宿主上解析到旧版，日志里会出现
+  `[cmdgo] Config 没有任何 volatile 字段，设置页不会显示该区块`——照着升 schemastery
+  即可，不用怀疑别处。
+
+- **0.2.x 上所有图片都变成 `[image omitted: … could not be read]`**（#12）：
+  dsh 0.2.x 的 `readImageRequest` 第二参数从 0.1.x 的 policy（`{maxPixels, maxBytes}`）
+  换成了 `ImageRequestTarget`（`{width, height, maxBytes}`），`validateTarget()` 对缺
+  `width`/`height` 直接抛错——旧形状在 0.2.x 上 100% 失败，而抛错被协议层吞掉，
+  表现是视觉全灭且无日志（模型只能念出占位文字）。0.9.4 起用与宿主同一套
+  `requestImageDimensions()` 几何把 ref 投影成 target 再要图；0.1.x 宿主按
+  「新形状被 validate 拒 → 回退旧 policy」处理（按 attachmentId 记忆，不反复试错）。
+  读取失败现在会留一条 warn 日志（每个附件一次，带原始错误信息）——占位文字仍会
+  发出（半截成功不能翻成整轮失败），但原因不再只能靠模型念出来。
+  **区分**：harness 自己在纯文本路由上的替换文案是
+  `[image omitted because this model accepts text only; …]`（模态声明问题）；本插件的
+  占位是 `[image omitted: attachment … could not be read]`（读取失败，看 warn 日志）。
 
 - **装完不显示**：`dsh plugin add` 只写 profile 清单，运行中的 loader 需要重启（或热装配工具）才会加载；另外检查 `~/.dsh/profiles/web/cordis.patch.yml` 是否残留同 id 的 `disabled: true` 条目——卸载器会写它阻断自装配，重装前应删除。
 - **模型列表为空（显示 0）**：目录来自 `https://api.commandcode.ai/provider/v1/models`（免鉴权）。
